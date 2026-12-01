@@ -1,0 +1,7 @@
+REVISI KONDISI UNIT RFID
+
+Pada menu Stok > Breakdown unit & RFID berdasarkan kategori dan menu Daftar RFID setiap unit, kolom Kondisi sekarang menyediakan pilihan untuk mengubah kondisi: Layak pakai, Tidak layak pakai, Belum diperiksa, dan Perlu pemeriksaan.
+
+Perubahan disimpan langsung ke public.jm_packages.condition_status di Supabase. Hanya unit berstatus REGISTERED atau IN_STOCK yang dapat diubah. Unit yang sudah dalam pengiriman/terkirim tidak dapat diubah dari kontrol ini.
+
+Tidak ada migrasi SQL baru. Fitur ini menggunakan hak UPDATE pada tabel jm_packages dan kebijakan staff/admin yang sudah dibuat pada migrasi warehouse sebelumnya. Jika muncul error permission/RLS, jangan mengubah policy secara sembarangan; kirim pesan error untuk diperiksa.

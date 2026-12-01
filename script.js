@@ -2483,6 +2483,40 @@ adm.dashboard = () => {
     w.document.close(); setTimeout(() => w.print(), 400);
   }
 
+  // Ubah kondisi unit langsung ke Supabase (khusus paket yang masih berada di gudang).
+  window.jmSetPackageCondition = async function(packageId, condition) {
+    const allowed = ["LAYAK", "TIDAK_LAYAK", "BELUM_DIPERIKSA", "PERLU_PEMERIKSAAN"];
+    if (!allowed.includes(String(condition || "").toUpperCase())) return toast("Kondisi unit tidak valid.");
+    const pkg = (db.jmPackages || []).find(x => String(x.id) === String(packageId));
+    if (!pkg) return toast("Data paket tidak ditemukan. Refresh data lalu coba lagi.");
+    if (!["REGISTERED", "IN_STOCK"].includes(String(pkg.status || "").toUpperCase()))
+      return toast("Kondisi hanya dapat diubah untuk unit yang masih menunggu diterima atau berada di gudang.");
+    try {
+      const { error } = await supabaseClient.from("jm_packages")
+        .update({ condition_status: String(condition).toUpperCase(), updated_at: new Date().toISOString() })
+        .eq("id", packageId);
+      if (error) throw error;
+      pkg.condition_status = String(condition).toUpperCase();
+      toast("Kondisi unit berhasil diperbarui.");
+      render();
+    } catch (err) {
+      console.error(err);
+      toast(err.message || "Gagal memperbarui kondisi unit. Pastikan akun memiliki akses staff/admin.");
+    }
+  };
+
+  function jmConditionSelect(pkg) {
+    const current = String(pkg.condition_status || "BELUM_DIPERIKSA").toUpperCase();
+    const normalized = current === "PERLU_DIPERIKSA" ? "PERLU_PEMERIKSAAN" : current;
+    const options = [
+      ["LAYAK", "Layak pakai"],
+      ["TIDAK_LAYAK", "Tidak layak pakai"],
+      ["BELUM_DIPERIKSA", "Belum diperiksa"],
+      ["PERLU_PEMERIKSAAN", "Perlu pemeriksaan"]
+    ];
+    return `<select class="input sm" aria-label="Ubah kondisi unit" data-id="${esc(pkg.id)}" onchange="jmSetPackageCondition(this.dataset.id,this.value)" ${!["REGISTERED", "IN_STOCK"].includes(String(pkg.status || "").toUpperCase()) ? "disabled" : ""}>${options.map(([v,label]) => `<option value="${v}" ${normalized === v ? "selected" : ""}>${label}</option>`).join("")}</select>`;
+  }
+
   window.jmToggleCategory = function(category) {
     window.jmOpenCats = window.jmOpenCats || {};
     window.jmOpenCats[category] = !window.jmOpenCats[category];
@@ -2531,7 +2565,7 @@ adm.dashboard = () => {
           const photoStages=["RFID","FRONT","BACK","LEFT","RIGHT"];
           const photoUpload=u._virtual ? "" : photoStages.map(st=>{const exists=photos.some(ph=>ph.photo_stage===st);const label={RFID:"RFID pada produk",FRONT:"Depan",BACK:"Belakang",LEFT:"Kiri",RIGHT:"Kanan"}[st];return exists?`<small>✓ ${label} terkunci</small>`:`<label class="btn ghost sm">${label}<input type="file" accept="image/*" hidden onchange="jmUploadPackagePhoto('${u.id}',this,'${st}')"></label>`;}).join(" ");
           const action=u._virtual ? `<button type="button" class="btn sm" onclick="jmAddRfidToStockUnit('${esc(p.id)}','${esc(u.id)}')">Tambah RFID</button>` : `<button type="button" class="btn ghost sm" onclick="jmViewUnitPhotos('${esc(u.id)}')">Lihat foto (${photos.length}/5)</button><div class="jm-photo-actions">${photoUpload}</div>`;
-          return `<tr><td><b>${u.package_code?esc(u.package_code):'<span class="tag warn">Belum ada RFID</span>'}</b></td><td>${esc(code)}</td><td>${esc(p.name)}</td><td>${esc(u.location_code||"Belum ditetapkan")}</td><td>${esc(u.condition_status||"Belum diperiksa")}</td><td>${esc(statusText[u.status]||u.status)}</td><td>${action}${u.package_code?`<br><button type="button" class="btn ghost sm" data-code="${esc(u.package_code)}" onclick="jmPrintPackageLabels([this.dataset.code])">Cetak barcode</button>`:""}${links?`<br><small>${links}</small>`:""}</td></tr>`;
+          return `<tr><td><b>${u.package_code?esc(u.package_code):'<span class="tag warn">Belum ada RFID</span>'}</b></td><td>${esc(code)}</td><td>${esc(p.name)}</td><td>${esc(u.location_code||"Belum ditetapkan")}</td><td>${u._virtual ? esc(u.condition_status||"Belum diperiksa") : jmConditionSelect(u)}</td><td>${esc(statusText[u.status]||u.status)}</td><td>${action}${u.package_code?`<br><button type="button" class="btn ghost sm" data-code="${esc(u.package_code)}" onclick="jmPrintPackageLabels([this.dataset.code])">Cetak barcode</button>`:""}${links?`<br><small>${links}</small>`:""}</td></tr>`;
         }).join("");
       }).join("");
     }).join("");
@@ -2790,7 +2824,7 @@ adm.dashboard = () => {
     const inStock = packages.filter(p => p.status === "IN_STOCK").length;
     return `<div class="stats">${stat("Total RFID Code", packages.length)}${stat("Menunggu kedatangan", pending, "warn")}${stat("Sudah masuk gudang", inStock)}</div>
       <div class="panel"><h3>Alur penerimaan & dokumentasi</h3><p class="hint">Satu unit produk = satu RFID Code unik. RFID Code dibuat saat PO disimpan, dicetak sebelum/saat barang datang, lalu ditempel pada produk. Saat EPC dibaca di pintu/gudang, sistem mencatat satu unit masuk dan menambah stok satu.</p></div>
-      <div class="panel"><div class="row between"><h3>Daftar RFID setiap unit</h3><button class="btn ghost sm" onclick="refreshData(true)">Refresh</button></div>${table(["RFID Code / Barcode","ID Produk","Nama produk","Status","Lokasi","Kondisi","Foto","Aksi"], packages.map(p => { const photos = (db.jmPackagePhotos || []).filter(ph => String(ph.package_id) === String(p.id)); const prod = db.products.find(x => String(x.id) === String(p.product_id)); return `<tr><td><b>${esc(p.package_code)}</b></td><td>${esc(prod?.productCode || "-")}</td><td>${esc(jmProductName(p.product_id))}</td><td><span class="tag ${p.status === "IN_STOCK" ? "ok" : "warn"}">${esc(p.status || "REGISTERED")}</span></td><td>${esc(p.location_code || p.warehouse_code || "WH-01")}</td><td>${esc(p.condition_status || "Belum diperiksa")}</td><td>${photos.map(ph => `<a target="_blank" rel="noopener" href="${esc(ph.photo_url)}">${esc(ph.photo_stage || "Foto")}</a>`).join(" · ") || "Belum ada"}</td><td><button class="btn ghost sm" onclick="jmPrintPackageLabels([${JSON.stringify(p.package_code)}])">Cetak</button><label class="btn ghost sm">Foto sebelum<input type="file" accept="image/*" capture="environment" hidden onchange="jmUploadPackagePhoto('${p.id}',this,'BEFORE')"></label><label class="btn ghost sm">Foto sesudah<input type="file" accept="image/*" capture="environment" hidden onchange="jmUploadPackagePhoto('${p.id}',this,'AFTER')"></label></td></tr>`; }))}</div>`;
+      <div class="panel"><div class="row between"><h3>Daftar RFID setiap unit</h3><button class="btn ghost sm" onclick="refreshData(true)">Refresh</button></div>${table(["RFID Code / Barcode","ID Produk","Nama produk","Status","Lokasi","Kondisi","Foto","Aksi"], packages.map(p => { const photos = (db.jmPackagePhotos || []).filter(ph => String(ph.package_id) === String(p.id)); const prod = db.products.find(x => String(x.id) === String(p.product_id)); return `<tr><td><b>${esc(p.package_code)}</b></td><td>${esc(prod?.productCode || "-")}</td><td>${esc(jmProductName(p.product_id))}</td><td><span class="tag ${p.status === "IN_STOCK" ? "ok" : "warn"}">${esc(p.status || "REGISTERED")}</span></td><td>${esc(p.location_code || p.warehouse_code || "WH-01")}</td><td>${jmConditionSelect(p)}</td><td>${photos.map(ph => `<a target="_blank" rel="noopener" href="${esc(ph.photo_url)}">${esc(ph.photo_stage || "Foto")}</a>`).join(" · ") || "Belum ada"}</td><td><button class="btn ghost sm" onclick="jmPrintPackageLabels([${JSON.stringify(p.package_code)}])">Cetak</button><label class="btn ghost sm">Foto sebelum<input type="file" accept="image/*" capture="environment" hidden onchange="jmUploadPackagePhoto('${p.id}',this,'BEFORE')"></label><label class="btn ghost sm">Foto sesudah<input type="file" accept="image/*" capture="environment" hidden onchange="jmUploadPackagePhoto('${p.id}',this,'AFTER')"></label></td></tr>`; }))}</div>`;
   };
 
 
