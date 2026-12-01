@@ -167,98 +167,7 @@
   const BATAL = "Pesanan Dibatalkan";
   const PAYS = ["Menunggu Verifikasi", "Terverifikasi", "Ditolak", "Lunas COD", "Bayar di Tempat"];
 
-  const JM_LOCAL_RFID_KEY = "jm_warehouse_rfid_local_v10";
-  window.JM_RFID_BUILD = "v11";
-  // Versi lokal baru sengaja tidak mengimpor kode RFID v8/v9 agar pengujian dimulai bersih.
-  try { localStorage.removeItem("jm_warehouse_rfid_local_v9"); localStorage.removeItem("jm_warehouse_rfid_local_v8"); } catch (_) {}
-  function jmReadLocalState() {
-    try { return JSON.parse(localStorage.getItem(JM_LOCAL_RFID_KEY) || "{}"); }
-    catch (_) { return {}; }
-  }
-  function jmWriteLocalState(state) {
-    localStorage.setItem(JM_LOCAL_RFID_KEY, JSON.stringify(state));
-  }
-  function jmSaveLocalState() {
-    const state = jmReadLocalState();
-    state.baseStockByProduct = state.baseStockByProduct || Object.fromEntries((db.products || []).map(p => [String(p.id), Number(p.stock || 0)]));
-    state.baseReceivedByPoItem = state.baseReceivedByPoItem || Object.fromEntries((db.pos || []).flatMap(po => po.items || []).map(i => [String(i.id), Number(i.received || 0)]));
-    state.packages = (db.jmPackages || []).filter(x => x.is_local_rfid).map(x => ({...x}));
-    state.stockByProduct = Object.fromEntries((db.products || []).map(p => [String(p.id), Number(p.stock || 0)]));
-    state.receivedByPoItem = Object.fromEntries((db.pos || []).flatMap(po => po.items || []).map(i => [String(i.id), Number(i.received || 0)]));
-    state.localMoves = (db.moves || []).filter(x => String(x.id || "").startsWith("local-"));
-    state.localOpnames = (db.opnames || []).filter(x => String(x.id || "").startsWith("local-"));
-    state.orderOverrides = state.orderOverrides || {};
-    state.photoMeta = (db.jmPackagePhotos || []).filter(x => x.is_local_photo).map(({blob, ...meta}) => meta);
-    jmWriteLocalState(state);
-  }
-  function jmApplyLocalState() {
-    const state = jmReadLocalState();
-    if (!state.baseStockByProduct) state.baseStockByProduct = Object.fromEntries((db.products || []).map(p => [String(p.id), Number(p.stock || 0)]));
-    if (!state.baseReceivedByPoItem) state.baseReceivedByPoItem = Object.fromEntries((db.pos || []).flatMap(po => po.items || []).map(i => [String(i.id), Number(i.received || 0)]));
-    if (!localStorage.getItem(JM_LOCAL_RFID_KEY)) jmWriteLocalState(state);
-    const saved = Array.isArray(state.packages) ? state.packages : [];
-    const map = new Map(saved.map(x => [String(x.id), {...x}]));
-    // Siapkan slot sebanyak kuantitas PO. Setiap unit wajib discan sendiri-sendiri.
-    for (const po of (db.pos || [])) for (const item of (po.items || [])) {
-      for (let n = 1; n <= Number(item.qty || 0); n++) {
-        const id = `local-${item.id}-${n}`;
-        if (!map.has(id)) map.set(id, {
-          id, package_code: "", product_id: String(item.productId),
-          purchase_order_item_id: String(item.id), package_sequence: n,
-          status: "REGISTERED", location_code: "", condition_status: "BELUM_DIPERIKSA",
-          is_local_rfid: true, created_at: new Date().toISOString()
-        });
-      }
-    }
-    db.jmPackages = [...(db.jmPackages || []).filter(x => !x.is_local_rfid), ...map.values()];
-    db.jmTags = (db.jmPackages || []).filter(x => x.package_code).map(x => ({
-      id: `local-tag-${x.id}`, package_id: x.id, epc_code: x.package_code,
-      is_active: true, is_local_rfid: true
-    }));
-    for (const product of (db.products || [])) {
-      if (state.stockByProduct && Object.prototype.hasOwnProperty.call(state.stockByProduct, String(product.id)))
-        product.stock = Number(state.stockByProduct[String(product.id)]);
-    }
-    for (const po of (db.pos || [])) for (const item of (po.items || [])) {
-      if (state.receivedByPoItem && Object.prototype.hasOwnProperty.call(state.receivedByPoItem, String(item.id)))
-        item.received = Number(state.receivedByPoItem[String(item.id)]);
-    }
-    const localMoves = Array.isArray(state.localMoves) ? state.localMoves : [];
-    db.moves = [...(db.moves || []).filter(x => !String(x.id || "").startsWith("local-")), ...localMoves];
-    const localOpnames = Array.isArray(state.localOpnames) ? state.localOpnames : [];
-    db.opnames = [...(db.opnames || []).filter(x => !String(x.id || "").startsWith("local-")), ...localOpnames];
-    for (const order of (db.orders || [])) {
-      const override = state.orderOverrides?.[String(order.id)];
-      if (override) Object.assign(order, override);
-    }
-  }
-
-  // Foto lokal disimpan sebagai Blob di IndexedDB, bukan Supabase Storage.
-  const JM_PHOTO_DB = "jm_local_package_photos_v10";
-  function jmPhotoStore() {
-    return new Promise((resolve, reject) => {
-      const req = indexedDB.open(JM_PHOTO_DB, 1);
-      req.onupgradeneeded = () => { if (!req.result.objectStoreNames.contains("photos")) req.result.createObjectStore("photos", {keyPath:"id"}); };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
-    });
-  }
-  async function jmPutLocalPhoto(row, blob) {
-    const database = await jmPhotoStore();
-    await new Promise((resolve, reject) => { const tx = database.transaction("photos", "readwrite"); tx.objectStore("photos").put({...row, blob}); tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); });
-    database.close();
-  }
-  async function jmGetLocalPhotos() {
-    const database = await jmPhotoStore();
-    const rows = await new Promise((resolve, reject) => { const req = database.transaction("photos", "readonly").objectStore("photos").getAll(); req.onsuccess = () => resolve(req.result || []); req.onerror = () => reject(req.error); });
-    database.close();
-    return rows.map(row => ({...row, photo_url: URL.createObjectURL(row.blob), is_local_photo:true}));
-  }
-  async function jmClearLocalPhotos() {
-    const database = await jmPhotoStore();
-    await new Promise((resolve, reject) => { const tx = database.transaction("photos", "readwrite"); tx.objectStore("photos").clear(); tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); });
-    database.close();
-  }
+  // Warehouse/RFID/foto/stok tidak lagi memakai localStorage atau IndexedDB.
 
   let db = {
     products: [], categories: [], categoryRows: [], reviews: [],
@@ -276,6 +185,26 @@
     if (error) throw error;
     return data;
   };
+
+  async function jmUploadPhotoToStorage(packageId, stage, file) {
+    const blob = await window.jmCompressImage(file);
+    const safeStage = String(stage).replace(/[^A-Za-z0-9_-]/g, "_");
+    const path = `${packageId}/${safeStage}/${Date.now()}-${crypto.randomUUID()}.jpg`;
+    const { error: uploadError } = await supabaseClient.storage.from("warehouse-photos").upload(path, blob, { contentType: "image/jpeg", upsert: false });
+    if (uploadError) throw uploadError;
+    const { data, error } = await supabaseClient.from("jm_package_photos").insert({ package_id: packageId, photo_stage: stage, file_name: file.name, storage_path: path, uploaded_by: me().id }).select("*").single();
+    if (error) { await supabaseClient.storage.from("warehouse-photos").remove([path]); throw error; }
+    const { data: signed, error: signError } = await supabaseClient.storage.from("warehouse-photos").createSignedUrl(path, 3600);
+    if (signError) throw signError;
+    return { ...data, photo_url: signed.signedUrl };
+  }
+  async function jmResolvePackagePhotoUrls(rows) {
+    return Promise.all((rows || []).map(async row => {
+      if (row.photo_url || !row.storage_path) return row;
+      const { data, error } = await supabaseClient.storage.from("warehouse-photos").createSignedUrl(row.storage_path, 3600);
+      return error ? row : { ...row, photo_url: data.signedUrl };
+    }));
+  }
 
   // Query Supabase.
   // Jika query gagal, error diteruskan agar tidak dianggap sebagai data kosong.
@@ -397,8 +326,6 @@
     const { data, error } = await query;
     if (error) throw error;
     db.orders = (data || []).map(mapOrder);
-    const localState = jmReadLocalState();
-    for (const order of db.orders) { const override = localState.orderOverrides?.[String(order.id)]; if (override) Object.assign(order, override); }
     return db.orders;
   }
 
@@ -445,6 +372,9 @@ async function loadAdminData() {
   const admin = u.role === "admin";
   const can = t => canOpen(u, t);
   const sb = supabaseClient;
+  // Buat slot paket permanen di Supabase dari kuantitas PO; bukan localStorage.
+  const { error: packageSyncError } = await sb.rpc("jm_sync_all_po_packages");
+  if (packageSyncError) { console.error("[PACKAGE SYNC]", packageSyncError); toast("Paket PO belum tersinkron. Jalankan SQL migrasi online terlebih dahulu."); }
 
 const results = await Promise.allSettled([
 
@@ -503,7 +433,7 @@ const results = await Promise.allSettled([
 // PENERIMAAN BARANG
 can("po") || can("reports")
   ? q(sb.from("purchase_receipts").select("*")
-      .order("receipt_date", { ascending: false }))
+      .order("received_at", { ascending: false }))
   : [],
 
     // SUPPLIER
@@ -637,12 +567,9 @@ const jmPackagePhotos = getResult(16, "JM PACKAGE PHOTOS", db.jmPackagePhotos);
     };
   });
 
-  // Overlay data uji lokal setelah PO dimuat; tidak mengubah Supabase.
-  jmApplyLocalState();
-  try {
-    const localPhotos = await jmGetLocalPhotos();
-    db.jmPackagePhotos = [...(db.jmPackagePhotos || []).filter(x => !x.is_local_photo), ...localPhotos];
-  } catch (photoErr) { console.warn("[LOCAL PHOTO LOAD]", photoErr); }
+  // Data warehouse, stok, opname, dan foto dibaca langsung dari Supabase.
+  // Tidak ada overlay stok/paket dari localStorage atau IndexedDB.
+  db.jmPackagePhotos = await jmResolvePackagePhotoUrls(db.jmPackagePhotos || []);
 
   // STOCK OPNAME
   db.opnames = opnames.map(x => {
@@ -662,7 +589,7 @@ const jmPackagePhotos = getResult(16, "JM PACKAGE PHOTOS", db.jmPackagePhotos);
       at: x.created_at
     };
   });
-  db.opnames = [...db.opnames, ...(jmReadLocalState().localOpnames || [])];
+
 
   // STOCK MOVEMENTS
   db.moves = moves.map(x => {
@@ -680,8 +607,7 @@ const jmPackagePhotos = getResult(16, "JM PACKAGE PHOTOS", db.jmPackagePhotos);
       at: x.created_at
     };
   }).reverse();
-  const persistedLocalMoves = jmReadLocalState().localMoves || [];
-  db.moves = [...db.moves, ...persistedLocalMoves];
+
 
   // ACTIVITY LOG
   db.log = logs.map(x => ({
@@ -1811,14 +1737,12 @@ if (currentProfile.role === "customer") {
 
   async function runOrderRpc(o, act, v) {
     if (act === "ship") return jmOpenOutboundScan(o, v || {});
-    if (act === "done" && jmReadLocalState().orderOverrides?.[String(o.id)]) {
-      const at = new Date().toISOString();
-      for (const pkg of (db.jmPackages || []).filter(p => String(p.order_id) === String(o.dbId || o.id) && p.status === "OUT_FOR_DELIVERY")) { pkg.status = "DELIVERED"; pkg.delivered_at = at; }
-      o.status = FLOW[4]; o.track = o.track || []; o.track.push({s:"Pesanan Selesai",at});
-      const state = jmReadLocalState(); state.orderOverrides[String(o.id)] = {...(state.orderOverrides[String(o.id)] || {}), status:o.status, track:o.track}; jmWriteLocalState(state); jmSaveLocalState();
-      closeModal(); render(); toast("Pesanan selesai. Status unit RFID diperbarui menjadi DELIVERED."); return;
-    }
     try {
+      if (act === "done") {
+        await rpc("jm_complete_order_with_packages", { p_order_id: String(o.dbId) });
+        await Promise.all([loadAdminData(), loadOrders()]);
+        closeModal(); render(); toast("Pesanan selesai. Status paket diperbarui di Supabase."); return;
+      }
       await rpc("jm_set_order_status", {
         p_order_id: String(o.dbId), p_action: act,
         p_courier: v.courier || null, p_vehicle: v.vehicle || null, p_resi: v.resi || null
@@ -1847,9 +1771,9 @@ if (currentProfile.role === "customer") {
       const bitmap=await createImageBitmap(file),scale=Math.min(1,1400/Math.max(bitmap.width,bitmap.height));
       const c=document.createElement("canvas");c.width=Math.max(1,Math.round(bitmap.width*scale));c.height=Math.max(1,Math.round(bitmap.height*scale));c.getContext("2d").drawImage(bitmap,0,0,c.width,c.height);
       const blob=await new Promise(r=>c.toBlob(r,"image/jpeg",.78));if(!blob)throw new Error("Foto tidak dapat diproses.");
-      const row={id:`local-photo-${packageId}-${stage}`,package_id:String(packageId),photo_stage:stage,created_at:new Date().toISOString(),file_name:file.name,is_local_photo:true};
-      await jmPutLocalPhoto(row,blob);db.jmPackagePhotos.push({...row,photo_url:URL.createObjectURL(blob)});jmSaveLocalState();
-      toast("Foto pengantaran tersimpan.");window.jmRenderOutbound(orderId);
+      const row = await jmUploadPhotoToStorage(packageId, stage, new File([blob], file.name || "delivery.jpg", { type: "image/jpeg" }));
+      db.jmPackagePhotos.push(row);
+      toast("Foto pengantaran tersimpan di Supabase Storage.");window.jmRenderOutbound(orderId);
     }catch(e){toast(e.message||"Gagal menyimpan foto pengantaran.");}finally{input.value="";}
   };
 
@@ -1874,7 +1798,7 @@ if (currentProfile.role === "customer") {
     const shortage = available.filter(x=>x.available<x.qty);
     if (shortage.length) return toast("Pengiriman diblokir: RFID unit di gudang tidak mencukupi untuk " + shortage.map(x=>`${x.name} (${x.available}/${x.qty})`).join(", "));
     window.jmOutboundDrafts[order.id] = {items:[], shipping};
-    openModal(`<div class="jm-rfid-modal"><div class="jm-modal-head"><div><span class="eyebrow">KIRIM PESANAN · ${esc(order.id)}</span><h3>Scan RFID barang keluar</h3><p class="hint">Scan setiap unit satu per satu (2 produk = 2 kali scan). Stok baru berkurang setelah konfirmasi.</p></div><span class="jm-modal-count" id="jmOutCount">0/${required}</span></div>
+    openModal(`<div class="jm-rfid-modal"><div class="jm-modal-head"><div><span class="eyebrow">KIRIM PESANAN · ${esc(order.id)}</span><h3>Scan RFID barang keluar</h3><p class="hint">Scan setiap unit satu per satu (2 produk = 2 kali scan). Stok produk sudah dikurangi saat checkout; konfirmasi ini memperbarui status paket RFID saja.</p></div><span class="jm-modal-count" id="jmOutCount">0/${required}</span></div>
       <div class="jm-out-lines" id="jmOutLines"></div>
       <div class="jm-scan-entry"><label for="jmOutEpc">Scan RFID unit</label><input id="jmOutEpc" autocomplete="off" placeholder="Scan EPC produk yang akan dikirim" onkeydown="if(event.key==='Enter'){event.preventDefault();jmStageOutboundRfid('${order.id}')}"><button class="btn" onclick="jmStageOutboundRfid('${order.id}')">Tambah hasil scan</button></div>
       <div class="jm-registered"><b>Unit discan</b><div id="jmOutList"></div><p class="hint">Setiap unit wajib memiliki minimal satu foto dokumentasi pengantaran.</p><div id="jmOutPhotoInputs"></div></div>
@@ -1905,7 +1829,7 @@ if (currentProfile.role === "customer") {
     window.jmRenderOutbound(orderId);
     toast("RFID valid. Stok belum dikurangi sampai konfirmasi.");
   };
-  window.jmConfirmOutbound = function(orderId) {
+  window.jmConfirmOutbound = async function(orderId) {
     const order=db.orders.find(o=>String(o.id)===String(orderId)), draft=window.jmOutboundDrafts[orderId];
     if(!order||!draft)return toast("Draft pengeluaran tidak ditemukan.");
     if(!jmOutTotals(order,draft).complete)return toast("Scan semua unit sesuai jumlah pesanan terlebih dahulu.");
@@ -1915,25 +1839,16 @@ if (currentProfile.role === "customer") {
     const courier=String($("jmOutCourier")?.value||"").trim();
     if(!courier)return toast("Nama kurir / petugas wajib diisi.");
     draft.shipping={courier,vehicle:String($("jmOutVehicle")?.value||"").trim(),resi:String($("jmOutResi")?.value||"").trim()};
-    for(const row of draft.items){
-      const pkg=(db.jmPackages||[]).find(p=>String(p.id)===String(row.id));
-      if(!pkg||pkg.status!=="IN_STOCK"||String(pkg.package_code).toUpperCase()!==row.epc)return toast(`RFID ${row.epc} sudah berubah status. Ulangi scan.`);
-    }
-    const at=new Date().toISOString();
-    for(const row of draft.items){
-      const pkg=db.jmPackages.find(p=>String(p.id)===String(row.id));
-      const product=db.products.find(p=>String(p.id)===String(pkg.product_id));
-      pkg.status="OUT_FOR_DELIVERY";pkg.shipped_at=at;pkg.order_id=order.dbId||order.id;pkg.location_code="Dalam pengiriman";
-      if(product)product.stock=Math.max(0,Number(product.stock||0)-1);
-      db.moves=db.moves||[];db.moves.push({id:`local-out-${Date.now()}-${pkg.id}`,at,name:product?.name||"Produk",type:"Pengeluaran pesanan",qty:-1,note:`${pkg.package_code} · Pesanan ${order.id}`});
-    }
-    const shipping=draft.shipping;
-    order.status=FLOW[3];order.courier=shipping.courier;order.vehicle=shipping.vehicle;order.resi=shipping.resi;order.shipDate=at;
-    order.track=order.track||[];order.track.push({s:"Pesanan Dikirim · stok dikurangi berdasarkan RFID",at});
-    const state=jmReadLocalState();state.orderOverrides=state.orderOverrides||{};state.orderOverrides[String(order.id)]={status:order.status,courier:order.courier,vehicle:order.vehicle,resi:order.resi,shipDate:order.shipDate,track:order.track};jmWriteLocalState(state);
-    jmSaveLocalState();delete window.jmOutboundDrafts[orderId];closeModal();render();
-    toast(`${draft.items.length} unit berhasil dikeluarkan. Stok berkurang sesuai RFID yang discan.`);
+    const btn=$("jmConfirmOut"); if(btn){btn.disabled=true;btn.textContent="Menyimpan pengiriman...";}
+    try {
+      await rpc("jm_ship_order_with_packages", { p_order_id: String(order.dbId || order.id), p_package_ids: draft.items.map(x=>x.id), p_courier: courier, p_vehicle: draft.shipping.vehicle || null, p_tracking_number: draft.shipping.resi || null });
+      delete window.jmOutboundDrafts[orderId];
+      await Promise.all([loadAdminData(), loadOrders()]);
+      closeModal(); render();
+      toast(`${draft.items.length} unit berhasil dikirim. Status paket dan pesanan tersimpan di Supabase. Stok tidak dipotong ulang karena sudah dipotong saat checkout.`);
+    } catch(err) { console.error("[OUTBOUND ONLINE]",err); if(btn)btn.disabled=false; toast(err.message || "Konfirmasi pengiriman gagal."); }
   };
+
 
   function orderAction(id, act) {
     const o = db.orders.find(x => x.id === id);
@@ -2209,15 +2124,15 @@ if (currentProfile.role === "customer") {
     const r = window.jmCheckPoEpc(itemId, input?.value);
     if (!r.ok) { window.jmPoEpcPreview(itemId); return toast(r.msg); }
     const slot = r.slot, epc = r.epc;
-    slot.package_code = epc;
-    slot.status = "REGISTERED";
-    slot.is_local_rfid = true;
-    slot.updated_at = new Date().toISOString();
-    db.jmTags = (db.jmTags || []).filter(t => String(t.package_id) !== String(slot.id));
-    db.jmTags.push({ id: `local-tag-${slot.id}`, package_id: slot.id, epc_code: epc, is_active: true, is_local_rfid: true });
-    jmSaveLocalState();
-    toast(`RFID ${epc} berhasil ditambahkan.`);
-    jmPreparePoRfid(itemId);
+    try {
+      const { error: packageError } = await supabaseClient.from("jm_packages").update({ package_code: epc, updated_at: new Date().toISOString() }).eq("id", slot.id).eq("status", "REGISTERED");
+      if (packageError) throw packageError;
+      const { error: tagError } = await supabaseClient.from("jm_package_rfid_tags").insert({ package_id: slot.id, epc_code: epc, is_active: true, registered_by: me().id });
+      if (tagError) { await supabaseClient.from("jm_packages").update({ package_code: null }).eq("id", slot.id); throw tagError; }
+      await loadAdminData();
+      toast(`RFID ${epc} berhasil disimpan ke Supabase.`);
+      jmPreparePoRfid(itemId);
+    } catch (err) { toast(err.message || "Gagal menyimpan RFID ke Supabase."); }
   };
 
   window.jmReceiveDrafts = window.jmReceiveDrafts || {};
@@ -2324,49 +2239,32 @@ if (currentProfile.role === "customer") {
     const po = db.pos.find(x => x.items.some(item => String(item.id) === String(itemId)));
     const item = po?.items.find(x => String(x.id) === String(itemId));
     if (!po || !item || window.jmPoClosed(po)) return toast("PO tidak aktif, sudah selesai, atau dibatalkan.");
-    const product = db.products.find(x => String(x.id) === String(item.productId));
-    if (!product) return toast("Produk tidak ditemukan.");
-    for (const scanned of draft) {
-      const pkg = (db.jmPackages || []).find(x => String(x.id) === String(scanned.id));
-      if (!pkg || pkg.status !== "REGISTERED" || String(pkg.package_code).toUpperCase() !== scanned.epc) return toast(`RFID ${scanned.epc} berubah status. Buka ulang penerimaan dan scan ulang.`);
-    }
-    const btn = $("jmConfirmReceive"); if (btn) { btn.disabled = true; btn.textContent = "Menyimpan foto..."; }
-    // 1) Simpan foto lebih dulu. Bila gagal, stok TIDAK berubah.
-    const photoRows = [];
+    const btn = $("jmConfirmReceive"); if (btn) { btn.disabled = true; btn.textContent = "Mengunggah foto..."; }
+    const uploaded = [];
     try {
-      const blobs = [];
-      for (const ph of photos) blobs.push(await window.jmCompressImage(ph.file));
-      const stamp = Date.now();
       for (const scanned of draft) {
-        for (let n = 0; n < blobs.length; n++) {
-          const row = { id: `local-photo-${scanned.id}-TERIMA-${stamp}-${n}`, package_id: String(scanned.id), photo_stage: "TERIMA", created_at: new Date().toISOString(), file_name: photos[n].file.name, is_local_photo: true };
-          await jmPutLocalPhoto(row, blobs[n]);
-          photoRows.push({...row, photo_url: URL.createObjectURL(blobs[n])});
-        }
+        const pkg = (db.jmPackages || []).find(x => String(x.id) === String(scanned.id));
+        if (!pkg || pkg.status !== "REGISTERED" || String(pkg.package_code).toUpperCase() !== scanned.epc) throw new Error(`RFID ${scanned.epc} berubah status. Buka ulang penerimaan dan scan ulang.`);
       }
+      for (const scanned of draft) for (const ph of photos) uploaded.push(await jmUploadPhotoToStorage(scanned.id, "TERIMA", ph.file));
+      if (btn) btn.textContent = "Menyimpan penerimaan...";
+      await rpc("jm_receive_po_with_packages", { p_po_item_id: itemId, p_package_ids: draft.map(x => x.id), p_location: location, p_condition: condition, p_note: note || null });
+      db.jmPackagePhotos = [...(db.jmPackagePhotos || []), ...uploaded];
+      photos.forEach(x => URL.revokeObjectURL(x.url));
+      delete window.jmReceiveDrafts[itemId]; delete window.jmReceivePhotos[itemId];
+      await loadAdminData();
+      closeModal(); render();
+      toast(`${draft.length} unit diterima. Stok dan penerimaan PO tersimpan di Supabase.`);
     } catch (err) {
-      console.error("[RECEIVE PHOTO]", err);
-      window.jmRefreshReceiveButton(itemId);
-      return toast(err.message || "Foto gagal disimpan. Penerimaan dibatalkan, stok belum berubah.");
+      console.error("[RECEIVE ONLINE]", err);
+      // Bersihkan metadata dan file yang sempat terunggah bila transaksi penerimaan gagal.
+      for (const row of uploaded) {
+        if (row.storage_path) await supabaseClient.storage.from("warehouse-photos").remove([row.storage_path]);
+        if (row.id) await supabaseClient.from("jm_package_photos").delete().eq("id", row.id);
+      }
+      if (btn) window.jmRefreshReceiveButton(itemId);
+      toast(err.message || "Penerimaan gagal. Periksa koneksi dan coba lagi.");
     }
-    db.jmPackagePhotos = [...(db.jmPackagePhotos || []), ...photoRows];
-    // 2) Baru ubah status unit & stok.
-    const at = new Date().toISOString();
-    draft.forEach(scanned => {
-      const pkg = db.jmPackages.find(x => String(x.id) === String(scanned.id));
-      pkg.status = "IN_STOCK"; pkg.location_code = location; pkg.condition_status = condition;
-      pkg.received_at = at; pkg.receive_note = note; pkg.is_local_rfid = true;
-      product.stock = Number(product.stock || 0) + 1;
-      item.received = Number(item.received || 0) + 1;
-      db.moves = db.moves || [];
-      db.moves.push({ id: `local-move-${Date.now()}-${scanned.id}`, at, name: product.name, type: "Penerimaan RFID", qty: 1, note: `${scanned.epc} · ${location}` });
-    });
-    jmSaveLocalState();
-    photos.forEach(x => URL.revokeObjectURL(x.url));
-    delete window.jmReceiveDrafts[itemId]; delete window.jmReceivePhotos[itemId];
-    const done = window.jmPoClosed(po);
-    closeModal(); render();
-    toast(`${draft.length} unit diterima, ${photos.length} foto tersimpan. Stok bertambah ${draft.length}.${done ? " PO selesai: RFID ditutup." : ""}`);
   };
 
   /* ---------- STOCK OPNAME ---------- */
@@ -2395,21 +2293,17 @@ if (currentProfile.role === "customer") {
     if (!p || !Number.isInteger(physical) || physical < 0) return toast("Stok fisik tidak valid.");
     if (hasPackages && scannedPackages.length === 0) return toast("Scan RFID unit yang ditemukan di gudang terlebih dahulu.");
     if (hasPackages && physical !== scannedPackages.length) return toast("Jumlah fisik harus sama dengan jumlah RFID unik yang discan.");
-    const scanNote = scannedPackages.length ? `RFID discan (${scannedPackages.length}): ${scannedPackages.map(x => x.package_code).join(", ")}` : "Belum ada unit RFID; opname manual.";
-    const note = [baseNote, scanNote].filter(Boolean).join(" | ");
+    const note = [baseNote, scannedPackages.length ? `RFID discan (${scannedPackages.length}): ${scannedPackages.map(x => x.package_code).join(", ")}` : "Opname manual tanpa RFID"].filter(Boolean).join(" | ");
     const before = Number(p.stock || 0), diff = physical - before;
     if (diff !== 0 && !baseNote) return toast("Isi penyebab selisih stok.");
-    if (!confirm(`Stok sistem ${before}, fisik ${physical}, selisih ${diff}. Simpan penyesuaian lokal?`)) return;
-    const at = new Date().toISOString();
-    p.stock = physical;
-    db.opnames = db.opnames || [];
-    db.opnames.unshift({id:`local-opname-${Date.now()}`,productId:String(p.id),name:p.name,before,physical,diff,note,by:me()?.name||me()?.email||"Admin",at});
-    db.moves = db.moves || [];
-    if (diff) db.moves.push({id:`local-opname-move-${Date.now()}`,at,name:p.name,type:"Penyesuaian stock opname",qty:diff,note});
-    jmSaveLocalState();
-    window.jmOpnameScans = [];
-    toast("Stock opname tersimpan pada data pengujian browser. Stok diperbarui.");
-    render();
+    if (!confirm(`Stok sistem ${before}, fisik ${physical}, selisih ${diff}. Simpan penyesuaian ke Supabase?`)) return;
+    try {
+      await rpc("jm_save_stock_opname", { p_product_id: p.id, p_physical_stock: physical, p_note: note, p_package_ids: scannedPackages.map(x => x.id) });
+      window.jmOpnameScans = [];
+      await loadAdminData();
+      toast("Stock opname tersimpan di Supabase. Stok dan riwayat pergerakan diperbarui.");
+      render();
+    } catch (err) { console.error("[OPNAME ONLINE]", err); toast(err.message || "Stock opname gagal disimpan."); }
   }
 
 
@@ -2637,7 +2531,7 @@ adm.dashboard = () => {
     return `<div class="stats">${stat("Nilai persediaan (modal)", money(sum(products, p => Number(p.stock || 0) * (p.cost || 0))))}${stat("Stok menipis", low.length, low.length ? "warn" : "")}${stat("Total unit RFID di gudang", unitRows.length)}</div>
     ${low.length ? `<div class="alert">Perlu restock: ${low.map(p => `<b>${esc(p.name)}</b> (${p.stock})`).join(", ")}. <a onclick="adminTab='po';render()">Buat purchase order</a></div>` : ""}
     <div class="panel"><h3>Stok produk</h3>${table(["Produk", "Stok sistem", "Unit RFID terdaftar", "Minimum", "Status", "Nilai"], byProduct)}</div>
-    <div class="panel"><div class="row between"><h3>Breakdown unit & RFID berdasarkan kategori</h3><div class="row"><button class="btn ghost sm" onclick="refreshData(true).then(()=>render())">Refresh</button><button class="btn red sm" onclick="jmResetLocalRfid()">Reset RFID</button></div></div><p class="hint">Semua kategori dan produk ditampilkan. Unit stok yang belum memiliki RFID tetap muncul dan dapat didaftarkan satu kali. Unit dengan kondisi selain LAYAK tidak dapat dikirim.</p>${table(["RFID Code", "ID Produk", "Nama produk", "Lokasi", "Kondisi", "Status", "Aksi"], unitTable)}</div>
+    <div class="panel"><div class="row between"><h3>Breakdown unit & RFID berdasarkan kategori</h3><div class="row"><button class="btn ghost sm" onclick="refreshData(true).then(()=>render())">Refresh</button><button class="btn ghost sm" onclick="refreshData(true).then(()=>render())">Refresh RFID</button></div></div><p class="hint">Semua kategori dan produk ditampilkan. Unit stok yang belum memiliki RFID tetap muncul dan dapat didaftarkan satu kali. Unit dengan kondisi selain LAYAK tidak dapat dikirim.</p>${table(["RFID Code", "ID Produk", "Nama produk", "Lokasi", "Kondisi", "Status", "Aksi"], unitTable)}</div>
     <div class="panel"><h3>Riwayat pergerakan stok</h3>${table(["Waktu", "Produk", "Jenis", "Jumlah", "Keterangan"], (db.moves || []).slice(-40).reverse().map(m => `<tr><td>${fmt(m.at)}</td><td>${esc(m.name)}</td><td>${esc(m.type)}</td><td>${m.qty}</td><td>${esc(m.note)}</td></tr>`))}</div>`;
   };
 
@@ -2836,18 +2730,26 @@ adm.dashboard = () => {
     return `${prefix}-${String(unit?.package_sequence || siblings.length || 1).padStart(2,"0")}`;
   }
   window.jmAddRfidToStockUnit = async function(productId, virtualId) {
-    const p=db.products.find(x=>String(x.id)===String(productId)); if(!p)return toast("Produk tidak ditemukan.");
-    const existing=(db.jmPackages||[]).filter(x=>String(x.product_id)===String(productId)&&x.status==="IN_STOCK");
-    const available=Math.max(0,Number(p.stock||0)-existing.filter(x=>x.package_code).length);
-    if(!available)return toast("Tidak ada unit stok tanpa RFID yang dapat didaftarkan.");
-    const epc=prompt(`Masukkan / scan EPC RFID untuk ${p.name}:`); if(!epc)return;
-    const code=epc.trim().replace(/\s+/g,"").toUpperCase(); if(!code)return toast("EPC tidak boleh kosong.");
-    if((db.jmPackages||[]).some(x=>String(x.package_code||"").toUpperCase()===code))return toast("EPC sudah digunakan unit lain.");
-    const sequence=existing.length+1,id=`local-stock-${productId}-${Date.now()}`;
-    db.jmPackages.push({id,product_id:String(productId),package_code:code,product_code:jmUnitProductCode(p,{package_sequence:sequence}),package_sequence:sequence,status:"IN_STOCK",condition_status:"BELUM_DIPERIKSA",location_code:"Gudang",is_local_rfid:true,rfid_locked:true,created_at:new Date().toISOString()});
-    db.jmTags=db.jmTags||[];db.jmTags.push({id:`local-tag-${id}`,package_id:id,epc_code:code,is_active:true,is_local_rfid:true});
-    jmSaveLocalState();render();toast(`RFID ${code} ditambahkan. Registrasi unit dikunci.`);
+    const product = db.products.find(p => String(p.id) === String(productId));
+    if (!product) return toast("Produk tidak ditemukan.");
+    const existing = (db.jmPackages || []).filter(p => String(p.product_id) === String(productId) && p.status === "IN_STOCK");
+    const available = Math.max(0, Number(product.stock || 0) - existing.length);
+    if (!available) return toast("Tidak ada stok fisik yang belum memiliki data paket RFID.");
+    const raw = prompt(`Masukkan / scan EPC RFID untuk ${product.name}:`);
+    if (!raw) return;
+    const epc = raw.trim().replace(/\s+/g, "").toUpperCase();
+    if (!epc) return toast("EPC tidak boleh kosong.");
+    if ((db.jmPackages || []).some(p => String(p.package_code || "").toUpperCase() === epc) || (db.jmTags || []).some(t => String(t.epc_code || "").toUpperCase() === epc)) return toast("EPC sudah digunakan.");
+    try {
+      const sequence = existing.length + 1;
+      const { data: pkg, error: packageError } = await supabaseClient.from("jm_packages").insert({ product_id: product.id, package_code: epc, package_sequence: sequence, status: "IN_STOCK", condition_status: "PERLU_DIPERIKSA", location_code: "WH-01" }).select("*").single();
+      if (packageError) throw packageError;
+      const { error: tagError } = await supabaseClient.from("jm_package_rfid_tags").insert({ package_id: pkg.id, epc_code: epc, is_active: true, registered_by: me().id });
+      if (tagError) { await supabaseClient.from("jm_packages").delete().eq("id", pkg.id); throw tagError; }
+      await loadAdminData(); render(); toast(`RFID ${epc} berhasil didaftarkan di Supabase.`);
+    } catch (err) { toast(err.message || "Gagal mendaftarkan RFID."); }
   };
+
   window.jmViewUnitPhotos = function(packageId) {
     const photos=(db.jmPackagePhotos||[]).filter(x=>String(x.package_id)===String(packageId));
     const names={RFID:"Foto RFID pada produk",FRONT:"Foto sisi depan",BACK:"Foto sisi belakang",LEFT:"Foto sisi kiri",RIGHT:"Foto sisi kanan"};
@@ -2865,34 +2767,14 @@ adm.dashboard = () => {
       const canvas=document.createElement("canvas");canvas.width=Math.max(1,Math.round(bitmap.width*scale));canvas.height=Math.max(1,Math.round(bitmap.height*scale));
       canvas.getContext("2d").drawImage(bitmap,0,0,canvas.width,canvas.height);
       const blob=await new Promise(resolve=>canvas.toBlob(resolve,"image/jpeg",0.78));if(!blob)throw new Error("Foto gagal diproses.");
-      const row={id:`local-photo-${packageId}-${stage}`,package_id:String(packageId),photo_stage:stage,created_at:new Date().toISOString(),file_name:file.name,is_local_photo:true};
-      await jmPutLocalPhoto(row,blob);db.jmPackagePhotos=[...(db.jmPackagePhotos||[]),{...row,photo_url:URL.createObjectURL(blob)}];
-      jmSaveLocalState();toast("Foto berhasil disimpan dan dikunci.");render();
+      const row = await jmUploadPhotoToStorage(packageId, stage, new File([blob], file.name || "package.jpg", { type: "image/jpeg" }));
+      db.jmPackagePhotos=[...(db.jmPackagePhotos||[]),row];
+      toast("Foto berhasil diunggah ke Supabase Storage dan dikunci.");render();
     }catch(err){console.error(err);toast(err.message||"Foto gagal disimpan.");}
     finally{input.value="";}
   };
 
-  window.jmResetLocalRfid = async function() {
-    if (!confirm("Hapus seluruh RFID/barcode yang terdaftar di browser, foto tersimpan, draft pengiriman, dan perubahan stok simulasi? Data produk, customer, PO, pesanan, pembayaran, serta database Supabase TIDAK dihapus.")) return;
-    const state = jmReadLocalState();
-    const baseStock = state.baseStockByProduct || Object.fromEntries((db.products || []).map(p => [String(p.id), Number(p.stock || 0)]));
-    const baseReceived = state.baseReceivedByPoItem || Object.fromEntries((db.pos || []).flatMap(po => po.items || []).map(i => [String(i.id), Number(i.received || 0)]));
-    db.jmPackages = (db.jmPackages || []).filter(x => !x.is_local_rfid);
-    db.jmTags = (db.jmTags || []).filter(x => !x.is_local_rfid);
-    for (const po of (db.pos || [])) for (const item of (po.items || [])) item.received = Number(baseReceived[String(item.id)] ?? item.received ?? 0);
-    for (const product of (db.products || [])) product.stock = Number(baseStock[String(product.id)] ?? product.stock ?? 0);
-    db.moves = (db.moves || []).filter(x => !String(x.id || "").startsWith("local-"));
-    db.opnames = (db.opnames || []).filter(x => !String(x.id || "").startsWith("local-"));
-    db.jmPackagePhotos = (db.jmPackagePhotos || []).filter(x => !x.is_local_photo);
-    try { await jmClearLocalPhotos(); } catch (e) { console.warn(e); }
-    const clean = {baseStockByProduct:baseStock, baseReceivedByPoItem:baseReceived, packages:[], stockByProduct:baseStock, receivedByPoItem:baseReceived, localMoves:[], localOpnames:[], orderOverrides:{}, photoMeta:[]};
-    jmWriteLocalState(clean);
-    window.jmReceiveDrafts = {};
-    window.jmOutboundDrafts = {};
-    try { await loadOrders(); } catch (e) { console.warn("[RESET ORDER OVERLAY]", e); }
-    toast("RFID/barcode dan foto pada browser sudah direset. Data bisnis tetap aman.");
-    render();
-  };
+
 
   adm.packages = () => {
     const packages = db.jmPackages || [];
@@ -2930,8 +2812,7 @@ adm.dashboard = () => {
     try {
       const { data: photoRows, error: photoCheckError } = await supabaseClient.from("jm_package_photos").select("package_id").in("package_id", packageIds);
       if (photoCheckError) throw photoCheckError;
-      // Prototype: foto bisa berasal dari Supabase atau IndexedDB pada browser ini.
-      // Foto lokal hanya tersedia pada perangkat/browser yang sama.
+      // Foto harus memiliki metadata Supabase; foto lokal browser tidak diterima.
       const photographed = new Set([
         ...(photoRows || []).map(r => String(r.package_id)),
         ...(db.jmPackagePhotos || []).filter(ph => ph.is_local_photo).map(ph => String(ph.package_id))
@@ -2984,20 +2865,20 @@ adm.dashboard = () => {
 
   window.jmStartDelivery = async function(id) {
     try {
-      const { data: lines, error: lErr } = await supabaseClient.from("jm_delivery_packages").select("id,package_id,delivery_status").eq("delivery_id", id);
-      if (lErr) throw lErr;
-      if (!lines?.length || lines.some(x => x.delivery_status !== "LOADED")) throw new Error("Semua paket harus lolos verifikasi loading terlebih dahulu.");
-      const { error } = await supabaseClient.from("jm_deliveries").update({ status: "IN_TRANSIT", departed_at: new Date().toISOString() }).eq("id", id);
-      if (error) throw error;
-      const { error: linesUpdateError } = await supabaseClient.from("jm_delivery_packages").update({ delivery_status: "IN_TRANSIT" }).eq("delivery_id", id);
-      if (linesUpdateError) throw linesUpdateError;
-      for (const line of lines) {
-        const { error: packageUpdateError } = await supabaseClient.from("jm_packages").update({ status: "IN_TRANSIT" }).eq("id", line.package_id);
-        if (packageUpdateError) throw packageUpdateError;
-      }
-      await loadAdminData(); toast("Pengiriman dimulai. Status kendaraan dan paket diperbarui; GPS live belum diaktifkan."); render();
+      await rpc("jm_start_delivery", { p_delivery_id: id });
+      await loadAdminData();
+      toast("Pengiriman dimulai. Status kendaraan dan paket diperbarui di Supabase; GPS live belum diaktifkan."); render();
     } catch (err) { toast(err.message || "Pengiriman belum dapat dimulai."); }
   };
+  window.jmCompleteDelivery = async function(id) {
+    if (!confirm("Tandai seluruh paket dalam pengiriman ini sudah diterima tujuan?")) return;
+    try {
+      await rpc("jm_complete_delivery", { p_delivery_id: id });
+      await loadAdminData();
+      toast("Pengiriman selesai. Semua paket ditandai DELIVERED di Supabase."); render();
+    } catch (err) { toast(err.message || "Pengiriman belum dapat diselesaikan."); }
+  };
+
 
   adm.fleet = () => {
     const vehicles = db.jmVehicles || [];
@@ -3008,7 +2889,7 @@ adm.dashboard = () => {
     <div class="panel"><h3>Registrasi kendaraan</h3><form class="fgrid" onsubmit="jmSaveVehicle(event)"><label>Kode kendaraan<input id="jmVehicleCode" placeholder="JM-01" required></label><label>Nomor polisi<input id="jmPlate" placeholder="BK 1234 XX" required></label><label class="full">GPS Device ID (opsional — integrasi ditunda)<input id="jmGpsDevice" placeholder="Boleh dikosongkan untuk prototype"></label><button class="btn full">Simpan kendaraan</button></form></div>
     <div class="panel"><h3>Buat Delivery Order / manifest</h3><form class="fgrid" onsubmit="jmCreateDelivery(event)"><label>Kode pengiriman<input id="jmDeliveryCode" placeholder="JM-DO-2026-001" required></label><label>Kendaraan<select id="jmDeliveryVehicle" required>${vehicles.map(v => `<option value="${v.id}">${esc(v.vehicle_code)} — ${esc(v.plate_number)}</option>`).join("")}</select></label><label class="full">Tujuan pengiriman<input id="jmDeliveryDestination" placeholder="Alamat customer"></label><label class="full">Driver User ID (opsional)<input id="jmDeliveryDriver" placeholder="UUID akun driver"></label><label class="full">Pilih paket (Ctrl/Command untuk memilih lebih dari satu)<select id="jmDeliveryPackages" multiple size="6" required>${packages.map(p => `<option value="${p.id}">${esc(p.package_code)} — ${esc(jmProductName(p.product_id))}</option>`).join("")}</select></label><button class="btn full">Buat manifest</button></form></div>
     <div class="panel"><h3>Verifikasi loading dengan handheld RFID</h3><p class="hint">Driver cukup scan satu RFID Code pada setiap unit. Kode yang sama sudah tercetak sebagai barcode dan diprogram sebagai EPC RFID. Sistem memeriksa manifest sebelum mengizinkan loading.</p><form class="fgrid" onsubmit="jmVerifyDeliveryScan(event)"><label class="full">Delivery Order<select id="jmVerifyDelivery" required>${deliveryOptions}</select></label><label class="full">Scan satu RFID Code<input id="jmDeliveryRfid" placeholder="Scan RFID unit" autocomplete="off" required></label><button class="btn full">Verifikasi paket dimuat</button></form></div>
-    <div class="panel"><h3>Daftar pengiriman</h3>${table(["Delivery","Kendaraan","Tujuan","Status","Paket","Aksi"], deliveries.map(d => { const v = vehicles.find(x => x.id === d.vehicle_id); const lines = (db.jmDeliveryPackages || []).filter(x => x.delivery_id === d.id); return `<tr><td><b>${esc(d.delivery_code)}</b></td><td>${esc(v?.vehicle_code || "-")}</td><td>${esc(d.destination || "-")}</td><td>${esc(d.status)}</td><td>${lines.filter(x => x.delivery_status === "LOADED").length}/${lines.length} loaded</td><td>${["DRAFT","READY_FOR_LOADING"].includes(d.status) ? `<button class="btn sm" onclick="jmStartDelivery('${d.id}')">Mulai perjalanan</button>` : "-"}</td></tr>`; }))}</div>
+    <div class="panel"><h3>Daftar pengiriman</h3>${table(["Delivery","Kendaraan","Tujuan","Status","Paket","Aksi"], deliveries.map(d => { const v = vehicles.find(x => x.id === d.vehicle_id); const lines = (db.jmDeliveryPackages || []).filter(x => x.delivery_id === d.id); return `<tr><td><b>${esc(d.delivery_code)}</b></td><td>${esc(v?.vehicle_code || "-")}</td><td>${esc(d.destination || "-")}</td><td>${esc(d.status)}</td><td>${lines.filter(x => x.delivery_status === "LOADED").length}/${lines.length} loaded</td><td>${["DRAFT","READY_FOR_LOADING"].includes(d.status) ? `<button class="btn sm" onclick="jmStartDelivery('${d.id}')">Mulai perjalanan</button>` : d.status === "IN_TRANSIT" ? `<button class="btn sm" onclick="jmCompleteDelivery('${d.id}')">Selesaikan pengiriman</button>` : "-"}</td></tr>`; }))}</div>
     <div class="panel"><h3>GPS kendaraan — tahap berikutnya</h3><p class="hint">Integrasi GPS live sengaja ditunda. Untuk prototype saat ini, modul ini hanya mengelola data kendaraan dan status pengiriman. Kolom GPS Device ID boleh dikosongkan.</p><p>Jangan memasukkan username/password layanan GPS atau service-role key Supabase ke file JavaScript frontend.</p></div>
     <div class="panel"><h3>Daftar kendaraan</h3>${table(["Kode","Nomor polisi","GPS Device ID","Status"], vehicles.map(v => `<tr><td><b>${esc(v.vehicle_code)}</b></td><td>${esc(v.plate_number)}</td><td>${esc(v.gps_device_id || "Belum dihubungkan")}</td><td><span class="tag ${v.status === "ACTIVE" ? "ok" : "warn"}">${esc(v.status)}</span></td></tr>`))}</div>`;
   };
