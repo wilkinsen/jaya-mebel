@@ -297,7 +297,12 @@
     title: p.title || "",
     perms: p.perms || []
   });
-  const userById = id => (me() && me().id === id) ? me() : (db.customers.find(c => c.id === id) || {});
+  const userById = id => {
+    if (me() && String(me().id) === String(id)) return me();
+    return db.customers.find(c => String(c.id) === String(id))
+      || (db.staff || []).find(c => String(c.id) === String(id))
+      || {};
+  };
 
   /* ---------- PEMUAT DATA ---------- */
   async function loadCatalog() {
@@ -312,7 +317,7 @@
     const rows = await q(supabaseClient.from("reviews").select("*").order("created_at", { ascending: false }));
     db.reviews = rows.map(r => ({
       id: r.id, orderId: String(r.order_id), productId: String(r.product_id), userId: r.user_id,
-      userName: r.user_name || "Pembeli", rating: Number(r.rating), text: r.comment || "", at: r.created_at
+      userName: userById(r.user_id).name || "Pembeli", rating: Number(r.rating), text: r.comment || "", at: r.created_at
     }));
   }
 
@@ -1300,7 +1305,7 @@ const jmPackagePhotos = getResult(16, "JM PACKAGE PHOTOS", db.jmPackagePhotos);
     if (!o || o.userId !== u.id) return `<section class="wrap"><div class="empty">Pesanan tidak ditemukan.</div></section>`;
     const idx = FLOW.indexOf(o.status), done = o.status === FLOW[4];
     const reviews = !done ? "" : `<div class="panel"><h3>Beri penilaian</h3>${o.items.map(i => {
-      const v = db.reviews.find(r => r.orderId === o.id && r.productId === i.pid);
+      const v = db.reviews.find(r => String(r.orderId) === String(o.dbId) && r.productId === i.pid);
       return v ? `<div class="rv"><b>${esc(i.name)}</b><br><span class="stars">${stars(v.rating)}</span><p>${esc(v.text)}</p><small>Ulasan terkirim, terima kasih.</small></div>`
         : `<div class="rv"><b>${esc(i.name)}</b><div class="stars pick" id="st-${i.pid}" data-v="0">${[1, 2, 3, 4, 5].map(n => `<button type="button" onclick="pickStar('${i.pid}',${n})">★</button>`).join("")}</div>
           <textarea id="tx-${i.pid}" rows="2" placeholder="Ceritakan kualitas dan kenyamanan produk ini"></textarea><button class="btn sm" onclick="sendReview('${o.id}','${i.pid}')">Kirim ulasan</button></div>`;
@@ -1340,9 +1345,9 @@ const jmPackagePhotos = getResult(16, "JM PACKAGE PHOTOS", db.jmPackagePhotos);
 
     ask(refund ? "Batalkan &amp; ajukan pengembalian dana" : "Batalkan pesanan", fields, async v => {
       try {
-        await rpc("jm_cancel_order", { p_order_id: String(o.dbId), p_reason: v.reason, p_refund_info: v.refund || null });
+        await rpc("jm_customer_cancel_order", { p_order_id: String(o.dbId), p_reason: v.reason, p_refund_info: v.refund || null });
         await Promise.all([loadOrders(), loadCatalog()]);
-        toast(refund ? "Pesanan dibatalkan. Pengembalian dana sudah diajukan ke admin." : "Pesanan dibatalkan.");
+        toast(refund ? "Pesanan dibatalkan. Status pengembalian dana menunggu pemeriksaan admin." : "Pesanan dibatalkan.");
         render();
       } catch (error) {
         console.error("[CANCEL]", error);
@@ -1374,11 +1379,11 @@ const jmPackagePhotos = getResult(16, "JM PACKAGE PHOTOS", db.jmPackagePhotos);
   async function sendReview(orderId, pid) {
     const u = me(), o = db.orders.find(x => x.id === orderId), rating = +$("st-" + pid).dataset.v;
     if (!o || o.userId !== u.id || o.status !== FLOW[4]) return toast("Ulasan hanya bisa dikirim setelah pesanan selesai.");
-    if (db.reviews.some(r => r.orderId === orderId && r.productId === pid)) return toast("Anda sudah menilai produk ini.");
+    if (db.reviews.some(r => String(r.orderId) === String(o.dbId) && r.productId === pid)) return toast("Anda sudah menilai produk ini.");
     if (rating < 1) return toast("Pilih jumlah bintang dulu.");
     try {
       const { error } = await supabaseClient.from("reviews").insert({
-        order_id: orderId, product_id: String(pid), user_id: u.id, user_name: u.name,
+        order_id: o.dbId, product_id: String(pid), user_id: u.id,
         rating, comment: $("tx-" + pid).value.trim()
       });
       if (error) throw error;
@@ -2489,7 +2494,9 @@ adm.dashboard = () => {
     const low = products.filter(p => Number(p.stock || 0) <= Number(p.min || 0));
     const unitRows = (Array.isArray(db.jmPackages) ? db.jmPackages : []).filter(pkg => {
       const parent = (db.pos || []).find(po => po.items.some(item => String(item.id) === String(pkg.purchase_order_item_id)));
-      return !parent || parent.status !== "Dibatalkan";
+      const status = String(pkg.status || "").toUpperCase();
+      const inWarehouse = ["REGISTERED", "IN_STOCK"].includes(status);
+      return inWarehouse && (!parent || parent.status !== "Dibatalkan");
     });
     const byProduct = products.map(p => {
       const units = unitRows.filter(x => String(x.product_id) === String(p.id));
@@ -2923,7 +2930,7 @@ adm.dashboard = () => {
       ${stat("Pendapatan COD", money(sum(paid.filter(o => o.method === "COD"), o => o.total)))}${stat("Pendapatan non-COD", money(sum(paid.filter(o => o.method !== "COD"), o => o.total)))}${stat("Belum terealisasi", money(sum(pending, o => o.total)), "warn")}</div>
     <div class="panel"><h3>Produk terlaris</h3>${table(["Produk", "Terjual"], Object.entries(top).sort((a, b) => b[1] - a[1]).map(([n, q]) => `<tr><td>${esc(n)}</td><td>${q}</td></tr>`))}</div>
     <div class="panel"><h3>Penjualan terbayar</h3>${table(["Pesanan", "Tanggal bayar", "Metode", "Total"], paid.map(o => `<tr><td>${o.id}</td><td>${fmt(o.paidAt)}</td><td>${o.method}</td><td>${money(o.total)}</td></tr>`))}</div>
-    <div class="panel"><h3>Riwayat aktivitas</h3>${table(["Waktu", "Oleh", "Aktivitas"], db.log.slice(0, 25).map(l => `<tr><td>${fmt(l.at)}</td><td>${esc(l.by)}</td><td>${esc(l.text)}</td></tr>`))}</div>${reportFoot()}`;
+    <div class="panel"><h3>Riwayat aktivitas</h3>${table(["Waktu", "Oleh", "Aktivitas"], db.log.slice(0, 25).map(l => { const actor = userById(l.by); return `<tr><td>${fmt(l.at)}</td><td>${esc(actor.name || actor.full_name || l.by || "-")}</td><td>${esc(l.text)}</td></tr>`; }))}</div>${reportFoot()}`;
   };
   const period = () => rep.from || rep.to ? `${rep.from || "awal"} s.d. ${rep.to || "sekarang"}` : "Semua periode";
   const reportHead = () => `<div class="onlyprint d-page"><style>${DOC_CSS}</style>${kop("LAPORAN PENJUALAN", "Periode: " + esc(period()))}
@@ -2999,7 +3006,7 @@ adm.dashboard = () => {
 
   function accountReviews(u) {
     const mine = db.reviews.filter(r => r.userId === u.id), wait = [];
-    db.orders.filter(o => o.userId === u.id && o.status === FLOW[4]).forEach(o => o.items.forEach(i => { if (!db.reviews.some(r => r.orderId === o.id && r.productId === i.pid)) wait.push([o, i]); }));
+    db.orders.filter(o => o.userId === u.id && o.status === FLOW[4]).forEach(o => o.items.forEach(i => { if (!db.reviews.some(r => String(r.orderId) === String(o.dbId) && r.productId === i.pid)) wait.push([o, i]); }));
     return sechead("Ulasan saya", "Bantu pembeli lain dengan menilai produk yang sudah Anda terima.") +
       `<div class="panel"><h3>Menunggu ulasan</h3>${wait.map(([o, i]) => `<div class="line"><div class="grow"><b>${esc(i.name)}</b><br><small>Pesanan ${o.id}</small></div><button class="btn sm" onclick="go('order','${o.id}')">Beri ulasan</button></div>`).join("") || "<small>Tidak ada yang menunggu.</small>"}</div>
       <div class="panel"><h3>Ulasan terkirim</h3>${mine.map(r => `<div class="rv"><b>${esc((db.products.find(p => p.id === r.productId) || {}).name || "Produk")}</b><br><span class="stars">${stars(r.rating)}</span> <small>${fmt(r.at)}</small><p>${esc(r.text) || "<small>Tanpa komentar</small>"}</p></div>`).join("") || "<small>Belum ada ulasan.</small>"}</div>`;

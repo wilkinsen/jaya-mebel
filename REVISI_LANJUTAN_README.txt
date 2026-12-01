@@ -1,26 +1,25 @@
-JAYA MEBEL - REVISI LANJUTAN CUSTOMER, ULASAN, DAN LAPORAN
+JAYA MEBEL - REVISI LANJUTAN (PERBAIKAN KOREKSI)
 
-Isi revisi:
-1. Ulasan: menghapus pengiriman kolom reviews.user_name karena kolom tersebut tidak ada di database.
-2. Pengembalian dana: customer menggunakan RPC jm_customer_cancel_order yang memvalidasi kepemilikan pesanan, status pesanan, dan mengembalikan stok satu kali bila stok memang pernah dipotong.
-3. Breakdown Unit & RFID: paket LOADED, OUT_FOR_DELIVERY, IN_TRANSIT, DELIVERED, dan SHIPPED tidak dihitung sebagai ketersediaan unit gudang.
-4. Riwayat aktivitas: menampilkan nama akun yang tersedia dari data profil; UUID tidak ditampilkan sebagai nama.
+Perbaikan kode yang diterapkan:
+1. Ulasan: tidak lagi mengirim kolom reviews.user_name yang tidak ada.
+2. Ulasan: order_id dikirim memakai UUID orders.id (o.dbId), bukan order_number yang tampil ke customer. Pemeriksaan ulasan yang sudah ada juga memakai UUID yang sama.
+3. Pembatalan/pengajuan pengembalian dana oleh customer: memakai RPC jm_customer_cancel_order (khusus customer), bukan jm_cancel_order yang merupakan fungsi staf/admin.
+4. Teks notifikasi refund tidak mengklaim dana sudah diajukan/terkirim sebelum pemeriksaan admin.
+5. Breakdown Unit & RFID: hanya paket REGISTERED dan IN_STOCK yang dihitung sebagai unit gudang. Paket OUT_FOR_DELIVERY, IN_TRANSIT, DELIVERED, dan SHIPPED tetap tersimpan di database tetapi tidak dihitung sebagai ketersediaan gudang.
+6. Riwayat aktivitas: mencoba menampilkan nama dari profil customer/staff yang tersedia; UUID tetap menjadi fallback jika profil pengguna tidak dapat dibaca oleh hak akses yang berlaku.
 
 PENERAPAN:
 A. Supabase
-- Jalankan sekali file:
-  app/supabase/migrations/202612010002_customer_review_refund_reports.sql
-- Jalankan pada project Supabase Production Jaya Mebel yang sama.
-- Jika SQL menampilkan error, hentikan dan kirim pesan error lengkap. Jangan lanjut deploy.
+- Jalankan sekali file supabase/migrations/202612010002_customer_review_refund_reports.sql pada project Production Jaya Mebel.
+- Pastikan SQL Editor tersambung ke database. Jika muncul "Connection string is missing", query BELUM berhasil dijalankan. Sambungkan ulang project/SQL Editor lalu jalankan seluruh file.
+- Jangan jalankan ulang migration 001.
 
 B. Website
-- Gunakan seluruh isi folder app dari ZIP ini untuk mengganti isi folder app pada repository GitHub yang sama.
-- Jangan menghapus .git dari working copy lokal yang sudah terhubung ke repository.
+- Salin isi folder app dari ZIP ini ke root working copy repository jaya-mebel-audit, tanpa menimpa folder .git.
+- Jalankan node --check script.js (sudah diperiksa pada paket ini).
 - Commit dan push ke branch jaya-mebel-audit.
-- Netlify Production branch sudah diarahkan ke jaya-mebel-audit; setelah push, periksa Deploys sampai Published.
+- Periksa Netlify Deploys dan pastikan production deploy memakai commit terbaru dari jaya-mebel-audit.
 
-CATATAN PENTING:
-- Kode telah diperiksa sintaks JavaScript-nya, tetapi transaksi database harus diuji di project Supabase Production.
-- Untuk pembayaran yang masih Menunggu Verifikasi, pesanan dibatalkan dan status refund menunggu pemeriksaan admin; uang tidak ditandai telah dikembalikan.
-- Untuk pembayaran Terverifikasi, fungsi mencoba membuat permintaan refund melalui jm_submit_refund yang sudah dibuat pada migrasi sebelumnya.
-- Jangan uji dengan pesanan aktif bernilai besar. Gunakan satu pesanan uji yang aman.
+CATATAN:
+- Kode lolos pemeriksaan sintaks JavaScript, tetapi belum diuji terhadap database Production. Tes dengan akun customer dan pesanan uji bernilai kecil.
+- Pengajuan refund bukan bukti bahwa dana sudah ditransfer. Admin tetap harus memeriksa dan memproses pengembalian dana.
