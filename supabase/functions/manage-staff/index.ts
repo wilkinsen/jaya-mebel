@@ -185,16 +185,26 @@ Deno.serve(async (req) => {
       const newId = created.user.id;
 
       try {
-        const { error: updateError } = await admin
-          .from("profiles")
-          .update({
-            full_name: name,
-            role: "staff",
-            active: true,
-          })
-          .eq("id", newId);
 
-        if (updateError) throw updateError;
+      const { data: updatedProfile, error: updateError } = await admin
+        .from("profiles")
+        .update({
+          full_name: name,
+          role: "staff",
+          active: true,
+        })
+        .eq("id", newId)
+        .select("id")
+        .maybeSingle();
+
+      if (updateError) throw updateError;
+
+      if (!updatedProfile) {
+        throw new Error(
+          "Profil Staff tidak ditemukan. Pastikan trigger pembuatan profiles berjalan."
+        );
+      }
+
 
         const rows = perms.map((menu_key: string) => ({
           staff_id: newId,
@@ -234,17 +244,12 @@ Deno.serve(async (req) => {
 
       const { error: updateError } = await admin
         .from("profiles")
-        .update({ full_name: name })
+        .update({
+          full_name: name,
+        })
         .eq("id", userId);
 
       if (updateError) throw updateError;
-
-      const { error: metadataError } =
-        await admin.auth.admin.updateUserById(userId, {
-          user_metadata: { full_name: name, title },
-        });
-
-      if (metadataError) throw metadataError;
 
       const { error: deleteError } = await admin
         .from("staff_permissions")

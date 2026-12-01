@@ -344,222 +344,227 @@
   }
 
 
-  async function loadAdminData() {
-    const u = me();
-    const admin = u.role === "admin";
-    const can = t => canOpen(u, t);
-    const sb = supabaseClient;
+  
+async function loadAdminData() {
+  const u = me();
+  const admin = u.role === "admin";
+  const can = t => canOpen(u, t);
+  const sb = supabaseClient;
 
-    const [
-      ,
-      customers,
-      staff,
-      expenses,
-      pos,
-      poItems,
-      receipts,
-      suppliers,
-      opnames,
-      moves,
-      logs
-    ] = await Promise.all([
-      loadOrders().catch(e => console.warn("[ORDERS]", e.message)),
+const results = await Promise.allSettled([
 
-admin || can("customers")
-  ? (async () => {
-      const { data, error } = await sb
-        .from("profiles")
-        .select("id, full_name, username, phone, role, active, created_at")
-        .eq("role", "customer")
-        .order("created_at", { ascending: false });
+    // CUSTOMER
+    admin || can("customers")
+      ? (async () => {
+          const { data, error } = await sb
+            .from("profiles")
+            .select("id, full_name, username, phone, role, active, created_at")
+            .eq("role", "customer")
+            .order("created_at", { ascending: false });
 
-      if (error) {
-        console.error("[LOAD CUSTOMERS]", error);
-        throw error;
-      }
+          if (error) throw error;
+          return data || [];
+        })()
+      : [],
 
-      return data || [];
-    })()
-  : [],
+    // STAFF: daftar staff hanya diambil oleh Admin Main
+    admin
+      ? (async () => {
+          const { data, error } =
+            await sb.functions.invoke("manage-staff", {
+              body: { action: "list" }
+            });
 
+          if (error) throw error;
+          if (data?.error) throw new Error(data.error);
 
-(async () => {
-  // Ambil seluruh akun dengan role staff.
-  const { data: staffRows, error: staffError } = await sb
-    .from("profiles")
-    .select("id, full_name, username, phone, role, active, created_at")
-    .eq("role", "staff")
-    .order("created_at", { ascending: false });
+          return (data?.staff || []).map(s => ({
+            ...mapProfile(s),
+            email: s.email || "",
+            title: s.title || "",
+            perms: s.perms || []
+          }));
+        })()
+      : [],
 
-  if (staffError) throw staffError;
+    // PENGELUARAN
+    can("expenses") || can("reports")
+      ? q(sb.from("expenses").select("*")
+          .order("expense_date", { ascending: false })
+          .order("created_at", { ascending: false }))
+      : [],
 
-  const staffIds = (staffRows || []).map(s => s.id);
+    // PURCHASE ORDER
+    can("po") || can("reports")
+      ? q(sb.from("purchase_orders").select("*")
+          .order("created_at", { ascending: false }))
+      : [],
 
-  // Ambil hak akses menu masing-masing staff.
-  let permissionRows = [];
+    // DETAIL PURCHASE ORDER
+    can("po") || can("reports")
+      ? q(sb.from("purchase_order_items").select("*"))
+      : [],
 
-  if (staffIds.length > 0) {
-    const { data, error } = await sb
-      .from("staff_permissions")
-      .select("staff_id, menu_key")
-      .in("staff_id", staffIds);
-
-    if (error) throw error;
-    permissionRows = data || [];
-  }
-
-  // Gabungkan profil dan hak akses.
-  return (staffRows || []).map(s => ({
-    ...mapProfile(s),
-    email: s.username || "",
-    perms: permissionRows
-      .filter(p => p.staff_id === s.id)
-      .map(p => p.menu_key)
-  }));
-})(),
-
-
-      can("expenses") || can("reports")
-        ? q(sb.from("expenses").select("*")
-            .order("expense_date", { ascending: false })
-            .order("created_at", { ascending: false }))
-        : [],
-
-      can("po") || can("reports")
-        ? q(sb.from("purchase_orders").select("*")
-            .order("created_at", { ascending: false }))
-        : [],
-
-      can("po") || can("reports")
-        ? q(sb.from("purchase_order_items").select("*"))
-        : [],
-
+// PENERIMAAN BARANG
 can("po") || can("reports")
   ? q(sb.from("purchase_receipts").select("*")
       .order("receipt_date", { ascending: false }))
   : [],
 
-      can("po")
-        ? q(sb.from("suppliers").select("*")
-            .eq("active", true)
-            .order("name"))
-        : [],
+    // SUPPLIER
+    can("po")
+      ? q(sb.from("suppliers").select("*")
+          .eq("active", true)
+          .order("name"))
+      : [],
 
-      can("opname")
-        ? q(sb.from("stock_opnames").select("*")
-            .order("created_at", { ascending: false })
-            .limit(100))
-        : [],
+    // STOCK OPNAME
+    can("opname")
+      ? q(sb.from("stock_opnames").select("*")
+          .order("created_at", { ascending: false })
+          .limit(100))
+      : [],
 
-      q(sb.from("stock_movements").select("*")
-        .order("created_at", { ascending: false })
-        .limit(100)),
+    // STOCK MOVEMENTS
+    q(sb.from("stock_movements").select("*")
+      .order("created_at", { ascending: false })
+      .limit(100)),
 
-      can("reports")
-        ? q(sb.from("activity_logs").select("*")
-            .order("created_at", { ascending: false })
-            .limit(50))
-        : [],
+    // ACTIVITY LOG
+    can("reports")
+      ? q(sb.from("activity_logs").select("*")
+          .order("created_at", { ascending: false })
+          .limit(50))
+      : [],
 
-      loadCatalog().catch(e => console.warn("[CATALOG]", e.message))
-    ]);
+    // KATALOG
+loadCatalog().catch(e => {
+  console.error("[CATALOG]", e);
+  return [];
+})
+]);
 
-db.customers = (customers || []).map(mapProfile);
-db.staff = staff || [];
+// Ambil hasil query satu per satu.
+// Jika satu query gagal, query lainnya tetap bisa digunakan.
+const getResult = (index, label) => {
+  const result = results[index];
 
-    db.expenses = expenses.map(x => ({
-      id: x.id,
-      date: x.expense_date,
-      type: x.category,
-      amount: Number(x.amount || 0),
-      note: x.note || "",
-      by: x.created_by || ""
-    }));
-
-    db.suppliers = suppliers;
-
-    // Gabungkan detail barang dan penerimaan ke masing-masing header PO.
-    db.pos = pos.map(po => {
-      const items = poItems
-        .filter(item => item.purchase_order_id === po.id)
-        .map(item => {
-          const product = db.products.find(
-            p => String(p.id) === String(item.product_id)
-          );
-
-const itemReceipts = [];
-
-          return {
-            id: item.id,
-            productId: String(item.product_id),
-            productName: product?.name || "Produk tidak ditemukan",
-            qty: Number(item.quantity),
-            received: Number(item.received_quantity),
-            cost: Number(item.unit_cost),
-            receipts: itemReceipts
-          };
-        });
-
-      const supplier = db.suppliers.find(
-        s => String(s.id) === String(po.supplier_id)
-      );
-
-      return {
-        id: po.id,
-        number: po.po_number,
-        supplierId: po.supplier_id,
-        supplier: supplier?.name || "Supplier tidak ditemukan",
-        items,
-        date: po.order_date,
-        eta: po.estimated_date,
-        note: po.note || "",
-        status: po.status,
-        created: po.created_at
-      };
-    });
-
-    db.opnames = opnames.map(x => {
-      const product = db.products.find(
-        p => String(p.id) === String(x.product_id)
-      );
-
-      return {
-        id: x.id,
-        productId: String(x.product_id),
-        name: product?.name || "Produk tidak ditemukan",
-        before: Number(x.system_stock),
-        physical: Number(x.physical_stock),
-        diff: Number(x.difference || 0),
-        note: x.note || "",
-        by: x.created_by || "-",
-        at: x.created_at
-      };
-    });
-
-    db.moves = moves.map(x => {
-      const product = db.products.find(
-        p => String(p.id) === String(x.product_id)
-      );
-
-      return {
-        id: x.id,
-        productId: String(x.product_id),
-        name: product?.name || "Produk tidak ditemukan",
-        type: x.movement_type,
-        qty: Number(x.quantity || 0),
-        note: x.note || "",
-        at: x.created_at
-      };
-    }).reverse();
-
-    db.log = logs.map(x => ({
-      text: x.activity || "-",
-      by: x.user_id || "-",
-      detail: x.detail || {},
-      at: x.created_at
-    }));
+  if (result.status === "rejected") {
+    console.error(`[LOAD ${label}]`, result.reason);
+    return [];
   }
 
+  return result.value ?? [];
+};
+
+// Urutan index mengikuti urutan query di dalam Promise.allSettled.
+const customers = getResult(1, "CUSTOMERS");
+const staff = getResult(2, "STAFF");
+const expenses = getResult(3, "EXPENSES");
+const pos = getResult(4, "PURCHASE ORDERS");
+const poItems = getResult(5, "PURCHASE ORDER ITEMS");
+const receipts = getResult(6, "PURCHASE RECEIPTS");
+const suppliers = getResult(7, "SUPPLIERS");
+const opnames = getResult(8, "STOCK OPNAMES");
+const moves = getResult(9, "STOCK MOVEMENTS");
+const logs = getResult(10, "ACTIVITY LOGS");
+
+  db.customers = (customers || []).map(mapProfile);
+  db.staff = staff || [];
+
+  db.expenses = expenses.map(x => ({
+    id: x.id,
+    date: x.expense_date,
+    type: x.category,
+    amount: Number(x.amount || 0),
+    note: x.note || "",
+    by: x.created_by || ""
+  }));
+
+  db.suppliers = suppliers;
+
+  // DETAIL PURCHASE ORDER
+  db.pos = pos.map(po => {
+    const items = poItems
+      .filter(item => item.purchase_order_id === po.id)
+      .map(item => {
+        const product = db.products.find(
+          p => String(p.id) === String(item.product_id)
+        );
+
+        return {
+          id: item.id,
+          productId: String(item.product_id),
+          productName: product?.name || "Produk tidak ditemukan",
+          qty: Number(item.quantity),
+          received: Number(item.received_quantity),
+          cost: Number(item.unit_cost),
+          receipts: []
+        };
+      });
+
+    const supplier = db.suppliers.find(
+      s => String(s.id) === String(po.supplier_id)
+    );
+
+    return {
+      id: po.id,
+      number: po.po_number,
+      supplierId: po.supplier_id,
+      supplier: supplier?.name || "Supplier tidak ditemukan",
+      items,
+      date: po.order_date,
+      eta: po.estimated_date,
+      note: po.note || "",
+      status: po.status,
+      created: po.created_at
+    };
+  });
+
+  // STOCK OPNAME
+  db.opnames = opnames.map(x => {
+    const product = db.products.find(
+      p => String(p.id) === String(x.product_id)
+    );
+
+    return {
+      id: x.id,
+      productId: String(x.product_id),
+      name: product?.name || "Produk tidak ditemukan",
+      before: Number(x.system_stock),
+      physical: Number(x.physical_stock),
+      diff: Number(x.difference || 0),
+      note: x.note || "",
+      by: x.created_by || "-",
+      at: x.created_at
+    };
+  });
+
+  // STOCK MOVEMENTS
+  db.moves = moves.map(x => {
+    const product = db.products.find(
+      p => String(p.id) === String(x.product_id)
+    );
+
+    return {
+      id: x.id,
+      productId: String(x.product_id),
+      name: product?.name || "Produk tidak ditemukan",
+      type: x.movement_type,
+      qty: Number(x.quantity || 0),
+      note: x.note || "",
+      at: x.created_at
+    };
+  }).reverse();
+
+  // ACTIVITY LOG
+  db.log = logs.map(x => ({
+    text: x.activity || "-",
+    by: x.user_id || "-",
+    detail: x.detail || {},
+    at: x.created_at
+  }));
+}
 
   function resetCaches() {
     Object.assign(db, {
@@ -3098,33 +3103,80 @@ async function changePassword(e) {
       <div class="row" style="margin:8px 0 14px">${menuBoleh.map(([k, n]) => `<label style="margin:0"><input type="checkbox" class="permEdit" value="${k}" style="width:auto" ${(s.perms || []).includes(k) ? "checked" : ""}> ${n}</label>`).join("")}</div>
       <div class="row"><button class="btn">Simpan</button><button type="button" class="btn ghost" onclick="closeModal()">Batal</button></div></form>`);
   }
-  async function saveStaffAccess(e, id) {
-    e.preventDefault();
-    const s = db.staff.find(x => x.id === id);
-    const perms = [...document.querySelectorAll(".permEdit:checked")].map(c => c.value);
-    if (!perms.length) return toast("Pilih minimal satu menu.");
-    try {
-      const { data, error } = await supabaseClient.functions.invoke(
-    "manage-staff",
-    {
-      body: {
-        action: "update",
-        userId: id,
-        name: s.name,
-        title: $("saTitle").value.trim(),
-        perms
-      }
-    }
-  );
+  
+async function saveStaffAccess(e, id) {
+  e.preventDefault();
 
-  if (error) throw error;
-  if (data?.error) throw new Error(data.error);
-    await loadAdminData();
-    closeModal();
-    toast("Akses staff berhasil diperbarui.");
-    render();
-    } catch (error) { toast(error.message); }
+  const s = db.staff.find(x => x.id === id);
+
+  if (!s) {
+    return toast("Data staff tidak ditemukan. Muat ulang halaman.");
   }
+
+  const perms = [
+    ...document.querySelectorAll(".permEdit:checked")
+  ].map(c => c.value);
+
+  const title = $("saTitle").value.trim();
+
+  if (!perms.length) {
+    return toast("Pilih minimal satu menu.");
+  }
+
+  try {
+    const { data, error } =
+      await supabaseClient.functions.invoke("manage-staff", {
+        body: {
+          action: "update",
+          userId: id,
+          name: s.name,
+          title,
+          perms
+        }
+      });
+
+    if (error) {
+      console.error("[UPDATE STAFF ERROR]", error);
+
+      let detail = error.message;
+
+      // Ambil pesan asli dari respons Edge Function.
+      if (error.context) {
+        try {
+          const response = error.context.clone();
+          const result = await response.json();
+
+          console.error("[EDGE FUNCTION RESPONSE]", result);
+
+          detail =
+            result.error ||
+            result.message ||
+            JSON.stringify(result);
+        } catch (readError) {
+          console.error("[ERROR RESPONSE READ]", readError);
+        }
+      }
+
+      throw new Error(detail);
+    }
+
+    if (data?.error) {
+      throw new Error(data.error);
+    }
+
+    await loadAdminData();
+
+    closeModal();
+
+    toast("Akses staff berhasil diperbarui.");
+
+    render();
+
+  } catch (error) {
+    console.error("[SAVE STAFF ACCESS]", error);
+    toast("Gagal menyimpan akses: " + error.message);
+  }
+}
 
   function staffPassword(id) {
     ask("Ubah password staff", [{ k: "pass", label: "Password baru (min. 6 karakter)", type: "password", req: 1 }], async v => {
